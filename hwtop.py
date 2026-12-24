@@ -217,14 +217,14 @@ class LinfoApp(QMainWindow):
         return self.system_stats.units.get(key, "")
 
     def _current_brush(self, key, value):
-        """HWiNFO-orange current values; red when a threshold is crossed."""
+        """Plain current values; red only when a threshold is crossed."""
         hot = (
             (key == "CPU Temperature" and value > 85)
             or (key == "GPU Temperature" and value > 85)
             or ("DIMM" in key and value > 65)
             or (key.startswith("NVMe") and value > 75)
         )
-        return QBrush(QColor("#e74c3c" if hot else "#f39c12"))
+        return QBrush(QColor("#e74c3c")) if hot else QBrush()
 
     def _update_item(self, key):
         values = self.system_stats.stats.get(key)
