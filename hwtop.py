@@ -22,7 +22,7 @@ class LinfoApp(QMainWindow):
         super().__init__()
         self.settings = QSettings("Linfo", "LinfoApp")
 
-        self.setWindowTitle("Linux Linfo Prototype")
+        self.setWindowTitle("Linfo")
         self.setWindowIcon(QIcon(resource_path("icon.svg")))
         self.setGeometry(100, 100, 800, 500)
 
@@ -30,7 +30,7 @@ class LinfoApp(QMainWindow):
         self.setStyleSheet(get_stylesheet(theme))
 
         self.component_expanded = {
-            "CPU": self.settings.value("cpu_expanded", False, type=bool),
+            "CPU": True,
             "GPU": True,  # default expanded
             "RAM": True,
         }
@@ -73,11 +73,13 @@ class LinfoApp(QMainWindow):
         self.table = QTableWidget()
         self.table.verticalHeader().setVisible(False)
         self.table.setColumnCount(5)
-        self.table.setColumnWidth(0, 200)
+        self.table.setColumnWidth(0, 280)
         self.table.setHorizontalHeaderLabels(["Metric", "Min", "Max", "Avg", "Current"])
         table_width = sum([self.table.columnWidth(i) for i in range(self.table.columnCount())])
         self.setGeometry(100, 100, table_width + 60, 500)  # add padding for borders/scroll
 
+        from PyQt6.QtWidgets import QHeaderView
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table)
 
         container = QWidget()
@@ -138,9 +140,17 @@ class LinfoApp(QMainWindow):
             return "RPM"
         return self.system_stats.units.get(key, "")
 
+    @staticmethod
+    def fmt(value, unit):
+        if unit in ("MHz", "MiB", "RPM"):
+            return f"{value:,.0f} {unit}"
+        if unit in ("°C", "%", "W"):
+            return f"{value:.1f} {unit}"
+        return f"{value} {unit}"
+
     def get_colored_item(self, key, value, unit):
         # Returns a table item with unit, bold font, color-coded if needed
-        text = f"{value} {unit}"
+        text = self.fmt(value, unit)
         item = QTableWidgetItem(text)
         font = QFont()
         font.setBold(True)
@@ -223,6 +233,7 @@ class LinfoApp(QMainWindow):
 
             self.table.insertRow(row)
             self.table.setCellWidget(row, 0, toggle_btn)
+            self.table.setSpan(row, 0, 1, 5)
             row += 1
 
             if not expanded:
@@ -248,7 +259,7 @@ class LinfoApp(QMainWindow):
                     self.table.setCellWidget(row, 0, freq_toggle)
                     unit = self.get_unit_for_key(key)
                     for col, val in zip(range(1, 4), [min(values), max(values), round(sum(values) / len(values), 1)]):
-                        item = QTableWidgetItem(f"{val} {unit}")
+                        item = QTableWidgetItem(self.fmt(val, unit))
                         item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                         self.table.setItem(row, col, item)
                     self.table.setItem(row, 4, self.get_colored_item(key, values[-1], unit))
@@ -262,7 +273,7 @@ class LinfoApp(QMainWindow):
                             self.table.insertRow(row)
                             self.table.setItem(row, 0, QTableWidgetItem(core_key))
                             for col, val in zip(range(1, 4), [min(core_values), max(core_values), round(sum(core_values) / len(core_values), 1)]):
-                                item = QTableWidgetItem(f"{val} MHz")
+                                item = QTableWidgetItem(self.fmt(val, "MHz"))
                                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                                 self.table.setItem(row, col, item)
                             self.table.setItem(row, 4, self.get_colored_item(core_key, core_values[-1], "MHz"))
@@ -276,7 +287,7 @@ class LinfoApp(QMainWindow):
                 self.table.setItem(row, 0, QTableWidgetItem(key))
                 unit = self.get_unit_for_key(key)
                 for col, val in zip(range(1, 4), [min(values), max(values), round(sum(values) / len(values), 1)]):
-                    item = QTableWidgetItem(f"{val} {unit}")
+                    item = QTableWidgetItem(self.fmt(val, unit))
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     self.table.setItem(row, col, item)
                 self.table.setItem(row, 4, self.get_colored_item(key, values[-1], unit))
