@@ -138,7 +138,7 @@ class LinfoApp(QMainWindow):
         help_menu = self.menuBar().addMenu("Help")
         about = QAction("About", self)
         about.triggered.connect(lambda: QMessageBox.information(
-            self, "About Linfo", "Linfo\nLinux hardware monitor (PyQt6)."))
+            self, "About Linfo", "Linfo 1.1\nLinux hardware monitor (PyQt6)."))
         help_menu.addAction(about)
 
     def _build_tree(self):
@@ -152,7 +152,8 @@ class LinfoApp(QMainWindow):
         header = self.tree.header()
         header.setSectionResizeMode(COL_SENSOR, QHeaderView.ResizeMode.Stretch)
         for col in (COL_CURRENT, COL_MIN, COL_MAX, COL_AVG):
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
+            self.tree.setColumnWidth(col, 110)
             self.tree.headerItem().setTextAlignment(
                 col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
