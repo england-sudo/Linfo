@@ -83,8 +83,15 @@ class AyatanaTray:
 # ---------------------------------------------
 def create_tray(parent, icon_path):
     if is_wayland():
-        print("Wayland detected — using AyatanaAppIndicator")
-        return AyatanaTray(parent, icon_path)
-    else:
-        print("X11 detected — using QSystemTrayIcon")
-        return QtTray(parent, icon_path)
+        try:
+            tray = AyatanaTray(parent, icon_path)
+            print("Wayland detected — using AyatanaAppIndicator")
+            return tray
+        except Exception as e:
+            # PyGObject/Ayatana not installed (common: it's a system
+            # package, not pip-installable into the venv). Qt's tray
+            # works fine on KDE Wayland via StatusNotifier.
+            print(f"AyatanaAppIndicator unavailable ({e}) — falling back to QSystemTrayIcon")
+            return QtTray(parent, icon_path)
+    print("X11 detected — using QSystemTrayIcon")
+    return QtTray(parent, icon_path)
