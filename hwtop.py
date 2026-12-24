@@ -1,162 +1,206 @@
 #!/usr/bin/env python3
+"""Linfo GUI — HWiNFO-style sensor tree.
+
+Tree of components -> metrics, columns Current / Min / Max / Average,
+updated in place (items are cached by metric key, never rebuilt per
+tick, so expansion, selection and scroll survive refreshes).
+Sensor polling runs on a worker thread; the GUI only renders.
+"""
 
 import sys
-import os
-import subprocess
-import psutil
+
+from PyQt6.QtCore import QSettings, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QPixmap, QPainter
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QVBoxLayout, QWidget, QTableWidget, QTableWidgetItem,
-    QToolButton, QSystemTrayIcon, QMenu, QMenuBar, QMessageBox
+    QApplication, QHeaderView, QMainWindow, QMessageBox, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
-from PyQt6.QtCore import QTimer, Qt, QSettings
-from PyQt6.QtGui import QColor, QFont, QIcon, QAction, QCursor
-from sensors import sensor
+
 from install import resource_path
-from tray_icon import create_tray
+from sensors import Sensor
 from settings_window import SettingsWindow
 from theme import get_stylesheet
+from tray_icon import create_tray
+
+# Column order matches HWiNFO: Current first, then Min/Max/Average.
+COL_SENSOR, COL_CURRENT, COL_MIN, COL_MAX, COL_AVG = range(5)
+
+# Category dot colors (icon per metric type, HWiNFO-style).
+_CATEGORY_COLORS = {
+    "temp": "#e67e22",
+    "usage": "#2d89ef",
+    "clock": "#9b59b6",
+    "power": "#e74c3c",
+    "fan": "#1abc9c",
+    "memory": "#27ae60",
+    "other": "#95a5a6",
+}
+
+
+def _category(key):
+    k = key.lower()
+    if "temperature" in k:
+        return "temp"
+    if "usage" in k:
+        return "usage"
+    if "frequency" in k:
+        return "clock"
+    if "power" in k:
+        return "power"
+    if "fan" in k:
+        return "fan"
+    if "memory" in k or "ram" in k or "swap" in k:
+        return "memory"
+    return "other"
+
+
+def _dot_icon(color):
+    pixmap = QPixmap(12, 12)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setBrush(QColor(color))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawEllipse(2, 2, 8, 8)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class Poller(QThread):
+    polled = pyqtSignal()
+
+    def __init__(self, stats, interval_ms):
+        super().__init__()
+        self.stats = stats
+        self.interval_ms = interval_ms
+        self.running = True
+
+    def run(self):
+        while self.running:
+            self.stats.update_all()
+            self.polled.emit()
+            self.msleep(self.interval_ms)
 
 
 class LinfoApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Linfo", "LinfoApp")
-
         self.setWindowTitle("Linfo")
         self.setWindowIcon(QIcon(resource_path("icon.svg")))
-        self.setGeometry(100, 100, 800, 500)
+        self.resize(860, 640)
+        self.setStyleSheet(get_stylesheet(self.settings.value("theme", "dark")))
 
-        theme = self.settings.value("theme", "dark")
-        self.setStyleSheet(get_stylesheet(theme))
+        self.system_stats = Sensor()
+        self._items = {}        # metric key -> QTreeWidgetItem
+        self._components = {}   # component name -> QTreeWidgetItem
+        self._icons = {c: _dot_icon(col) for c, col in _CATEGORY_COLORS.items()}
+        self.per_core_expanded = self.settings.value("cpu_expanded", False, type=bool)
 
-        self.component_expanded = {
-            "CPU": True,
-            "GPU": True,  # default expanded
-            "RAM": True,
-            "Storage": True,
-        }
-
-        # No root needed: sensors read world-readable sources.
-
-        # Initialize hardware sensor backend
-        self.system_stats = sensor()
-
-        # Menu Bar
-        menu_bar = self.menuBar()
-
-        # File Menu
-        file_menu = menu_bar.addMenu("File")
-        exit_action = QAction("Exit", self)
-        exit_action.triggered.connect(self.quit_app)
-        file_menu.addAction(exit_action)
-
-        # Settings Menu
-        settings_menu = menu_bar.addMenu("Settings")
-        open_settings_action = QAction("Preferences", self)
-        open_settings_action.triggered.connect(self.open_settings)
-        settings_menu.addAction(open_settings_action)
-
-        # View Menu (Placeholder for future features)
-        view_menu = menu_bar.addMenu("View")
-        toggle_cpu_action = QAction("Toggle Per-Core View", self, checkable=True)
-        toggle_cpu_action.setChecked(self.component_expanded["CPU"])
-        toggle_cpu_action.toggled.connect(lambda checked: self.toggle_component("CPU", checked))
-        view_menu.addAction(toggle_cpu_action)
-
-        # Help Menu
-        help_menu = menu_bar.addMenu("Help")
-        about_action = QAction("About", self)
-        about_action.triggered.connect(self.show_about)
-        help_menu.addAction(about_action)
-
-        # Set up main layout
-        layout = QVBoxLayout()
-        self.table = QTableWidget()
-        self.table.verticalHeader().setVisible(False)
-        self.table.setColumnCount(5)
-        self.table.setColumnWidth(0, 280)
-        self.table.setHorizontalHeaderLabels(["Metric", "Min", "Max", "Avg", "Current"])
-        table_width = sum([self.table.columnWidth(i) for i in range(self.table.columnCount())])
-        self.setGeometry(100, 100, table_width + 60, 500)  # add padding for borders/scroll
-
-        from PyQt6.QtWidgets import QHeaderView
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.table)
-
-        container = QWidget()
-        container.setLayout(layout)
-        self.setCentralWidget(container)
-
-        # Poll sensors on a worker thread; nvidia-smi subprocesses
-        # must not block the GUI.
-        from PyQt6.QtCore import QThread, pyqtSignal
-
-        class Poller(QThread):
-            polled = pyqtSignal()
-            def __init__(self, stats, interval_ms):
-                super().__init__()
-                self.stats = stats
-                self.interval_ms = interval_ms
-                self.running = True
-            def run(self):
-                while self.running:
-                    self.stats.update_all()
-                    self.polled.emit()
-                    self.msleep(self.interval_ms)
+        self._build_menus()
+        self._build_tree()
 
         interval = self.settings.value("polling_interval", 1000, type=int)
         self.poller = Poller(self.system_stats, interval)
-        self.poller.polled.connect(self.refresh_table)
+        self.poller.polled.connect(self.refresh)
         self.poller.start()
 
         self.tray = create_tray(self, resource_path("icon.svg"))
-
-        # Set up Setting window
         if self.settings.value("start_minimized", False, type=bool):
             self.hide()
         else:
             self.show()
 
-        self.per_core_expanded = self.settings.value("cpu_expanded", False, type=bool)
+    # -- construction -------------------------------------------------
+    def _build_menus(self):
+        file_menu = self.menuBar().addMenu("File")
+        exit_action = QAction("Exit", self)
+        exit_action.triggered.connect(self.quit_app)
+        file_menu.addAction(exit_action)
 
-    def restore_from_tray(self):
-        self.showNormal()
-        self.activateWindow()
+        settings_menu = self.menuBar().addMenu("Settings")
+        prefs = QAction("Preferences", self)
+        prefs.triggered.connect(self.open_settings)
+        settings_menu.addAction(prefs)
 
-    def open_settings(self):
-        self.settings_window = SettingsWindow()
-        self.settings_window.show()
-        self.settings_window.destroyed.connect(self.apply_settings)  # when closed
+        view_menu = self.menuBar().addMenu("View")
+        self.per_core_action = QAction("Per-Core Frequencies", self, checkable=True)
+        self.per_core_action.setChecked(self.per_core_expanded)
+        self.per_core_action.toggled.connect(self._toggle_per_core)
+        view_menu.addAction(self.per_core_action)
+        expand = QAction("Expand All", self)
+        expand.triggered.connect(lambda: self.tree.expandAll())
+        view_menu.addAction(expand)
+        collapse = QAction("Collapse All", self)
+        collapse.triggered.connect(lambda: self.tree.collapseAll())
+        view_menu.addAction(collapse)
 
-    def apply_settings(self):
-        self.per_core_expanded = self.settings.value("cpu_expanded", False, type=bool)
-        interval = self.settings.value("polling_interval", 1000, type=int)
-        self.poller.interval_ms = interval
-        theme = self.settings.value("theme", "dark")
-        self.setStyleSheet(get_stylesheet(theme))
+        help_menu = self.menuBar().addMenu("Help")
+        about = QAction("About", self)
+        about.triggered.connect(lambda: QMessageBox.information(
+            self, "About Linfo", "Linfo\nLinux hardware monitor (PyQt6)."))
+        help_menu.addAction(about)
 
-    def quit_app(self):
-        self.poller.running = False
-        self.poller.wait(2000)
-        QApplication.instance().quit()
+    def _build_tree(self):
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(5)
+        self.tree.setHeaderLabels(["Sensor", "Current", "Minimum", "Maximum", "Average"])
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setRootIsDecorated(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setIndentation(18)
+        header = self.tree.header()
+        header.setSectionResizeMode(COL_SENSOR, QHeaderView.ResizeMode.Stretch)
+        for col in (COL_CURRENT, COL_MIN, COL_MAX, COL_AVG):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+            self.tree.headerItem().setTextAlignment(
+                col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-    def show_about(self):
-        QMessageBox.information(self, "About Linfo", "Linfo\nVersion 1.0\n\nSystem Hardware Monitor GUI built with PyQt6.")
+        layout = QVBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.tree)
+        container = QWidget()
+        container.setLayout(layout)
+        self.setCentralWidget(container)
 
-    def closeEvent(self, event):
-        """Minimize to tray on window close"""
-        event.ignore()
-        self.hide()
+    # -- structure ----------------------------------------------------
+    def _component_map(self):
+        stats = self.system_stats.stats
+        return {
+            "CPU": [
+                "CPU Usage", "CPU Frequency", "CPU Temperature",
+                *[k for k in sorted(stats) if "Tccd" in k],
+            ],
+            "GPU": [
+                "GPU Usage", "GPU Temperature", "GPU Core Frequency",
+                "GPU Power", "GPU Memory", "GPU Memory Frequency",
+                "GPU Memory Usage", "GPU Memory Controller Usage",
+                "GPU Fan Speed",
+                *sorted((k for k in stats if k.startswith("GPU Fan Speed RPM ")),
+                        key=lambda x: int(x.split()[-1])),
+                "GPU Throttle Temperature", "iGPU Temperature",
+            ],
+            "RAM": [
+                "RAM Usage", "RAM Used", "RAM Frequency",
+                *[k for k in sorted(stats) if "DIMM" in k],
+                "Swap Usage",
+            ],
+            "Storage": [k for k in sorted(stats) if k.startswith("NVMe")],
+        }
 
-    def get_unit_for_key(self, key):
-        # Returns the unit string for a given stat key
-        if key.startswith("Core "):
-            return "MHz"
-        # This is hacky, but it works for now
-        if "RPM" in key:
-            return "RPM"
-        return self.system_stats.units.get(key, "")
+    def _ensure_item(self, parent, key, label=None):
+        item = self._items.get(key)
+        if item is None:
+            item = QTreeWidgetItem(parent)
+            item.setText(COL_SENSOR, label or key)
+            item.setIcon(COL_SENSOR, self._icons[_category(key)])
+            for col in (COL_CURRENT, COL_MIN, COL_MAX, COL_AVG):
+                item.setTextAlignment(
+                    col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self._items[key] = item
+        return item
 
+    # -- rendering ----------------------------------------------------
     @staticmethod
     def fmt(value, unit):
         if unit in ("MHz", "MiB", "RPM"):
@@ -165,170 +209,108 @@ class LinfoApp(QMainWindow):
             return f"{value:.1f} {unit}"
         return f"{value} {unit}"
 
-    def get_colored_item(self, key, value, unit):
-        # Returns a table item with unit, bold font, color-coded if needed
-        text = self.fmt(value, unit)
-        item = QTableWidgetItem(text)
-        font = QFont()
-        font.setBold(True)
-        item.setFont(font)
-        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    def _unit(self, key):
+        if key.startswith("Core "):
+            return "MHz"
+        if "RPM" in key:
+            return "RPM"
+        return self.system_stats.units.get(key, "")
 
-        # Threshold-based color coding
-        if key == "CPU Temperature" and isinstance(value, (int, float)):
-            if value > 80:
-                item.setForeground(QColor("red"))
-            elif value > 60:
-                item.setForeground(QColor("orange"))
-        elif key == "GPU Temperature" and isinstance(value, (int, float)):
-            if value > 85:
-                item.setForeground(QColor("red"))
-            elif value > 70:
-                item.setForeground(QColor("orange"))
-        elif key == "CPU Usage" and isinstance(value, (int, float)):
-            if value > 90:
-                item.setForeground(QColor("red"))
-            elif value > 70:
-                item.setForeground(QColor("orange"))
-        elif key == "GPU Power" and isinstance(value, (int, float)):
-            if value > 450:
-                item.setForeground(QColor("red"))
-            elif value > 350:
-                item.setForeground(QColor("orange"))
-        return item
+    def _current_brush(self, key, value):
+        """HWiNFO-orange current values; red when a threshold is crossed."""
+        hot = (
+            (key == "CPU Temperature" and value > 85)
+            or (key == "GPU Temperature" and value > 85)
+            or ("DIMM" in key and value > 65)
+            or (key.startswith("NVMe") and value > 75)
+        )
+        return QBrush(QColor("#e74c3c" if hot else "#f39c12"))
 
-    def refresh_table(self):
+    def _update_item(self, key):
+        values = self.system_stats.stats.get(key)
+        if not values:
+            return
+        item = self._items[key]
+        unit = self._unit(key)
+        current = values[-1]
+        item.setText(COL_CURRENT, self.fmt(current, unit))
+        item.setText(COL_MIN, self.fmt(min(values), unit))
+        item.setText(COL_MAX, self.fmt(max(values), unit))
+        item.setText(COL_AVG, self.fmt(sum(values) / len(values), unit))
+        bold = QFont()
+        bold.setBold(True)
+        item.setFont(COL_CURRENT, bold)
+        item.setForeground(COL_CURRENT, self._current_brush(key, current))
 
-        # Build component map
-        component_map = {
-            "CPU": [
-                "CPU Usage",
-                "CPU Frequency",
-                "CPU Temperature",
-                *[k for k in sorted(self.system_stats.stats) if "Tccd" in k],
-                *[k for k in self.system_stats.stats if k.startswith("Core ")]
-            ],
-            "GPU": [
-                "GPU Usage",
-                "GPU Temperature",
-                "GPU Core Frequency",
-                "GPU Power",
-                "GPU Memory",
-                "GPU Memory Frequency",
-                "GPU Memory Usage",
-                "GPU Fan Speed",
-                *sorted(
-                    [k for k in self.system_stats.stats if k.startswith("GPU Fan Speed RPM ")],
-                    key=lambda x: int(x.split()[-1])
-                ),
-                "GPU Memory Controller Usage",
-                "GPU Throttle Temperature",
-                "iGPU Temperature",
-            ],
-            "RAM": [
-                "RAM Usage",
-                "RAM Used",
-                "RAM Frequency",
-                *[k for k in sorted(self.system_stats.stats) if "DIMM" in k],
-                "Swap Usage",
-            ],
-            "Storage": [
-                *[k for k in sorted(self.system_stats.stats) if k.startswith("NVMe")],
-            ],
-        }
-
-        self.table.setRowCount(0)
-        row = 0
-
-        for component, keys in component_map.items():
-            if not any(k in self.system_stats.stats for k in keys):
+    def refresh(self):
+        stats = self.system_stats.stats
+        for component, keys in self._component_map().items():
+            present = [k for k in keys if stats.get(k)]
+            if not present:
                 continue
-            comp_name = self.system_stats.component_names.get(component, component)
-            expanded = self.component_expanded.get(component, True)
+            parent = self._components.get(component)
+            if parent is None:
+                name = self.system_stats.component_names.get(component, component)
+                label = name if name == component else f"{name} ({component})"
+                parent = QTreeWidgetItem(self.tree)
+                parent.setText(COL_SENSOR, label)
+                bold = QFont()
+                bold.setBold(True)
+                parent.setFont(COL_SENSOR, bold)
+                parent.setExpanded(True)
+                self._components[component] = parent
+            for key in present:
+                self._ensure_item(parent, key)
+                self._update_item(key)
+                if key == "CPU Frequency":
+                    self._refresh_cores(parent)
 
-            # Insert a toggle row for the component
-            toggle_btn = QToolButton()
-            toggle_btn.setText(f"{comp_name} ({component})")
-            toggle_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-            toggle_btn.setCheckable(True)
-            toggle_btn.setChecked(expanded)
-            toggle_btn.setArrowType(Qt.ArrowType.UpArrow if expanded else Qt.ArrowType.DownArrow)
+    def _refresh_cores(self, cpu_parent):
+        freq_item = self._items.get("CPU Frequency")
+        if freq_item is None:
+            return
+        core_keys = sorted(
+            (k for k in self.system_stats.stats if k.startswith("Core ")),
+            key=lambda x: int(x.split()[1]))
+        for key in core_keys:
+            self._ensure_item(freq_item, key)
+            self._update_item(key)
+        if not self._components.get("_cores_init"):
+            freq_item.setExpanded(self.per_core_expanded)
+            self._components["_cores_init"] = True
 
-            def make_toggle_func(comp):
-                return lambda checked: self.toggle_component(comp, checked)
-
-            toggle_btn.toggled.connect(make_toggle_func(component))
-
-            self.table.insertRow(row)
-            self.table.setCellWidget(row, 0, toggle_btn)
-            self.table.setSpan(row, 0, 1, 5)
-            row += 1
-
-            if not expanded:
-                continue
-
-            for key in keys:
-                if key not in self.system_stats.stats:
-                    continue
-                values = self.system_stats.stats[key]
-                if not values:
-                    continue
-
-                # Handle CPU Frequency with per-core expansion separately.
-                if component == "CPU" and key == "CPU Frequency":
-                    self.table.insertRow(row)
-                    freq_toggle = QToolButton()
-                    freq_toggle.setText("CPU Frequency")
-                    freq_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-                    freq_toggle.setCheckable(True)
-                    freq_toggle.setChecked(self.per_core_expanded)
-                    freq_toggle.setArrowType(Qt.ArrowType.UpArrow if self.per_core_expanded else Qt.ArrowType.DownArrow)
-                    freq_toggle.toggled.connect(self.toggle_per_core)
-                    self.table.setCellWidget(row, 0, freq_toggle)
-                    unit = self.get_unit_for_key(key)
-                    for col, val in zip(range(1, 4), [min(values), max(values), round(sum(values) / len(values), 1)]):
-                        item = QTableWidgetItem(self.fmt(val, unit))
-                        item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                        self.table.setItem(row, col, item)
-                    self.table.setItem(row, 4, self.get_colored_item(key, values[-1], unit))
-                    row += 1
-
-                    if self.per_core_expanded:
-                        for core_key in sorted([k for k in keys if k.startswith("Core ")], key=lambda x: int(x.split()[1])):
-                            core_values = self.system_stats.stats[core_key]
-                            if not core_values:
-                                continue
-                            self.table.insertRow(row)
-                            self.table.setItem(row, 0, QTableWidgetItem(core_key))
-                            for col, val in zip(range(1, 4), [min(core_values), max(core_values), round(sum(core_values) / len(core_values), 1)]):
-                                item = QTableWidgetItem(self.fmt(val, "MHz"))
-                                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                                self.table.setItem(row, col, item)
-                            self.table.setItem(row, 4, self.get_colored_item(core_key, core_values[-1], "MHz"))
-                            row += 1
-                    continue  # Skip re-processing CPU Frequency and its cores.
-
-                if key.startswith("Core "):
-                    continue  # Already handled above.
-
-                self.table.insertRow(row)
-                self.table.setItem(row, 0, QTableWidgetItem(key))
-                unit = self.get_unit_for_key(key)
-                for col, val in zip(range(1, 4), [min(values), max(values), round(sum(values) / len(values), 1)]):
-                    item = QTableWidgetItem(self.fmt(val, unit))
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                    self.table.setItem(row, col, item)
-                self.table.setItem(row, 4, self.get_colored_item(key, values[-1], unit))
-                row += 1
-
-    def toggle_component(self, component, checked):
-        self.component_expanded[component] = checked
-        self.refresh_table()
-
-    def toggle_per_core(self, checked):
+    # -- actions ------------------------------------------------------
+    def _toggle_per_core(self, checked):
         self.per_core_expanded = checked
         self.settings.setValue("cpu_expanded", checked)
-        self.refresh_table()
+        freq_item = self._items.get("CPU Frequency")
+        if freq_item is not None:
+            freq_item.setExpanded(checked)
+
+    def restore_from_tray(self):
+        self.showNormal()
+        self.activateWindow()
+
+    def open_settings(self):
+        self.settings_window = SettingsWindow()
+        self.settings_window.show()
+        self.settings_window.destroyed.connect(self.apply_settings)
+
+    def apply_settings(self):
+        self.poller.interval_ms = self.settings.value(
+            "polling_interval", 1000, type=int)
+        self.setStyleSheet(get_stylesheet(self.settings.value("theme", "dark")))
+        self.per_core_action.setChecked(
+            self.settings.value("cpu_expanded", False, type=bool))
+
+    def quit_app(self):
+        self.poller.running = False
+        self.poller.wait(2000)
+        QApplication.instance().quit()
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.hide()
 
 
 if __name__ == "__main__":

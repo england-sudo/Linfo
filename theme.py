@@ -8,10 +8,15 @@ def get_stylesheet(theme: str) -> str:
             font-size: 10.5pt;
         }
 
-        QTableWidget {
-            background-color: #1e1e1e;
+        QTableWidget, QTreeWidget {
+            background-color: #161616;
+            alternate-background-color: #1e1e1e;
             gridline-color: #2c2c2c;
             selection-background-color: #2d89ef;
+            border: none;
+        }
+        QTreeWidget::item {
+            padding: 2px 4px;
         }
 
         QHeaderView::section {
@@ -56,10 +61,15 @@ def get_stylesheet(theme: str) -> str:
             font-size: 10.5pt;
         }
 
-        QTableWidget {
+        QTableWidget, QTreeWidget {
             background-color: #ffffff;
+            alternate-background-color: #f2f2f2;
             gridline-color: #cccccc;
             selection-background-color: #0078d7;
+            border: none;
+        }
+        QTreeWidget::item {
+            padding: 2px 4px;
         }
 
         QHeaderView::section {
