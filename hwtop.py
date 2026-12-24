@@ -33,6 +33,7 @@ class LinfoApp(QMainWindow):
             "CPU": True,
             "GPU": True,  # default expanded
             "RAM": True,
+            "Storage": True,
         }
 
         # No root needed: sensors read world-readable sources.
@@ -86,13 +87,27 @@ class LinfoApp(QMainWindow):
         container.setLayout(layout)
         self.setCentralWidget(container)
 
-        # Refresh stats every second
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.update_stats)
+        # Poll sensors on a worker thread; nvidia-smi subprocesses
+        # must not block the GUI.
+        from PyQt6.QtCore import QThread, pyqtSignal
 
-        # Set Up Polling Interval
+        class Poller(QThread):
+            polled = pyqtSignal()
+            def __init__(self, stats, interval_ms):
+                super().__init__()
+                self.stats = stats
+                self.interval_ms = interval_ms
+                self.running = True
+            def run(self):
+                while self.running:
+                    self.stats.update_all()
+                    self.polled.emit()
+                    self.msleep(self.interval_ms)
+
         interval = self.settings.value("polling_interval", 1000, type=int)
-        self.timer.start(interval)
+        self.poller = Poller(self.system_stats, interval)
+        self.poller.polled.connect(self.refresh_table)
+        self.poller.start()
 
         self.tray = create_tray(self, resource_path("icon.svg"))
 
@@ -116,11 +131,13 @@ class LinfoApp(QMainWindow):
     def apply_settings(self):
         self.per_core_expanded = self.settings.value("cpu_expanded", False, type=bool)
         interval = self.settings.value("polling_interval", 1000, type=int)
-        self.timer.setInterval(interval)
+        self.poller.interval_ms = interval
         theme = self.settings.value("theme", "dark")
         self.setStyleSheet(get_stylesheet(theme))
 
     def quit_app(self):
+        self.poller.running = False
+        self.poller.wait(2000)
         QApplication.instance().quit()
 
     def show_about(self):
@@ -144,7 +161,7 @@ class LinfoApp(QMainWindow):
     def fmt(value, unit):
         if unit in ("MHz", "MiB", "RPM"):
             return f"{value:,.0f} {unit}"
-        if unit in ("°C", "%", "W"):
+        if unit in ("°C", "%", "W", "GiB"):
             return f"{value:.1f} {unit}"
         return f"{value} {unit}"
 
@@ -180,8 +197,7 @@ class LinfoApp(QMainWindow):
                 item.setForeground(QColor("orange"))
         return item
 
-    def update_stats(self):
-        self.system_stats.update_all()
+    def refresh_table(self):
 
         # Build component map
         component_map = {
@@ -189,9 +205,11 @@ class LinfoApp(QMainWindow):
                 "CPU Usage",
                 "CPU Frequency",
                 "CPU Temperature",
+                *[k for k in sorted(self.system_stats.stats) if "Tccd" in k],
                 *[k for k in self.system_stats.stats if k.startswith("Core ")]
             ],
             "GPU": [
+                "GPU Usage",
                 "GPU Temperature",
                 "GPU Core Frequency",
                 "GPU Power",
@@ -203,18 +221,28 @@ class LinfoApp(QMainWindow):
                     [k for k in self.system_stats.stats if k.startswith("GPU Fan Speed RPM ")],
                     key=lambda x: int(x.split()[-1])
                 ),
+                "GPU Memory Controller Usage",
                 "GPU Throttle Temperature",
+                "iGPU Temperature",
             ],
             "RAM": [
                 "RAM Usage",
-                "RAM Frequency"
-            ]
+                "RAM Used",
+                "RAM Frequency",
+                *[k for k in sorted(self.system_stats.stats) if "DIMM" in k],
+                "Swap Usage",
+            ],
+            "Storage": [
+                *[k for k in sorted(self.system_stats.stats) if k.startswith("NVMe")],
+            ],
         }
 
         self.table.setRowCount(0)
         row = 0
 
         for component, keys in component_map.items():
+            if not any(k in self.system_stats.stats for k in keys):
+                continue
             comp_name = self.system_stats.component_names.get(component, component)
             expanded = self.component_expanded.get(component, True)
 
@@ -295,12 +323,12 @@ class LinfoApp(QMainWindow):
 
     def toggle_component(self, component, checked):
         self.component_expanded[component] = checked
-        self.update_stats()
+        self.refresh_table()
 
     def toggle_per_core(self, checked):
         self.per_core_expanded = checked
         self.settings.setValue("cpu_expanded", checked)
-        self.update_stats()
+        self.refresh_table()
 
 
 if __name__ == "__main__":

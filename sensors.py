@@ -21,8 +21,9 @@ UNKNOWN = "Unknown"
 
 # All GPU fields fetched in a single nvidia-smi call, in order.
 _GPU_QUERY_FIELDS = [
-    "name",
     "temperature.gpu",
+    "utilization.gpu",
+    "utilization.memory",
     "clocks.gr",
     "clocks.mem",
     "memory.used",
@@ -31,8 +32,9 @@ _GPU_QUERY_FIELDS = [
     "power.draw",
 ]
 _GPU_KEYS = [
-    "GPU Name",
     "GPU Temperature",
+    "GPU Usage",
+    "GPU Memory Controller Usage",
     "GPU Core Frequency",
     "GPU Memory Frequency",
     "GPU Memory Usage",
@@ -46,6 +48,10 @@ UNITS = {
     "CPU Frequency": "MHz",
     "CPU Temperature": "°C",
     "RAM Usage": "%",
+    "RAM Used": "GiB",
+    "Swap Usage": "%",
+    "GPU Usage": "%",
+    "GPU Memory Controller Usage": "%",
     "RAM Frequency": "MT/s",
     "GPU Temperature": "°C",
     "GPU Throttle Temperature": "°C",
@@ -83,6 +89,8 @@ class Sensor:
             "CPU": self._cpu_name(),
             "GPU": UNKNOWN,
         }
+        self._gpu_static_done = False
+        self._throttle_done = False
         # Prime psutil's cpu_percent so the first real reading is valid.
         psutil.cpu_percent(interval=None)
 
@@ -159,10 +167,14 @@ class Sensor:
             return
         values = [v.strip() for v in out.strip().splitlines()[0].split(",")]
         for key, value in zip(_GPU_KEYS, values):
-            if key == "GPU Name":
-                self.component_names["GPU"] = value
-            elif value not in ("[N/A]", "N/A", ""):
+            if value not in ("[N/A]", "N/A", ""):
                 self._record(key, value)
+        if not self._gpu_static_done:
+            self._gpu_static_done = True
+            name = _run(["nvidia-smi", "--query-gpu=name",
+                         "--format=csv,noheader"])
+            if name:
+                self.component_names["GPU"] = name.strip()
 
     def _poll_gpu_fans_rpm(self):
         """Per-fan RPM via nvidia-settings. X11 only; silently skipped
@@ -185,13 +197,57 @@ class Sensor:
                     self._record(f"GPU Fan Speed RPM {idx}", int(match.group(1)))
 
     def _gpu_throttle_temperature(self):
-        if not shutil.which("nvidia-settings"):
+        if self._throttle_done or not shutil.which("nvidia-settings"):
             return
+        self._throttle_done = True  # static value; read once
         out = _run(["nvidia-settings", "-q", "[gpu:0]/GPUSlowdownTempThreshold"])
         if out:
             match = re.search(r":\s*(\d+)\.", out)
             if match:
                 self._record("GPU Throttle Temperature", int(match.group(1)))
+
+    def _poll_hwmon(self):
+        """Direct hwmon reads psutil doesn't surface well: per-CCD CPU
+        temps, DDR5 DIMM temps (spd5118), NVMe composite, iGPU edge.
+        All world-readable, no root."""
+        import glob
+        import os
+        counters = {}
+        for base in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            try:
+                with open(os.path.join(base, "name")) as f:
+                    chip = f.read().strip()
+            except OSError:
+                continue
+            if chip not in ("k10temp", "spd5118", "nvme", "amdgpu"):
+                continue
+            for path in sorted(glob.glob(os.path.join(base, "temp*_input"))):
+                label_path = path.replace("_input", "_label")
+                label = ""
+                try:
+                    with open(label_path) as f:
+                        label = f.read().strip()
+                except OSError:
+                    pass
+                try:
+                    with open(path) as f:
+                        value = int(f.read().strip()) / 1000.0
+                except (OSError, ValueError):
+                    continue
+                if chip == "k10temp" and label.startswith("Tccd"):
+                    key = f"CPU {label} Temperature"
+                elif chip == "spd5118":
+                    counters["dimm"] = counters.get("dimm", 0) + 1
+                    key = f"RAM DIMM {counters['dimm']} Temperature"
+                elif chip == "nvme" and label == "Composite":
+                    counters["nvme"] = counters.get("nvme", 0) + 1
+                    key = f"NVMe {counters['nvme']} Temperature"
+                elif chip == "amdgpu" and label == "edge":
+                    key = "iGPU Temperature"
+                else:
+                    continue
+                self.units.setdefault(key, "°C")
+                self._record(key, value)
 
     # -- main poll ----------------------------------------------------
     def update_all(self):
@@ -204,7 +260,11 @@ class Sensor:
             self._record(f"Core {i} Frequency", core.current)
 
         self._record("CPU Temperature", self._cpu_temperature())
-        self._record("RAM Usage", psutil.virtual_memory().percent)
+        vm = psutil.virtual_memory()
+        self._record("RAM Usage", vm.percent)
+        self._record("RAM Used", vm.used / 1024**3)
+        self._record("Swap Usage", psutil.swap_memory().percent)
+        self._poll_hwmon()
         self._record("RAM Frequency", self._ram_frequency)
 
         self._poll_gpu()
