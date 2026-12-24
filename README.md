@@ -1,56 +1,61 @@
 # Linfo
 
-**Linfo** is a sleek, responsive hardware monitoring tool for Linux, built with Python and PyQt6. It shows real-time system stats like CPU usage, temperatures, RAM, and GPU data, all inside a GUI with tray integration and dark mode support.
+**Linfo** is a hardware monitoring tool for Linux, built with Python and
+PyQt6. It shows real-time CPU, GPU, RAM, and storage stats in an
+HWiNFO-style sensor tree — Current / Minimum / Maximum / Average —
+with system-tray integration and dark/light themes. No root required.
 
 ---
 
-## 🔧 Features
+## Features
 
-- 🖥️ Real-time CPU, GPU, RAM monitoring
-- 🌡️ Temperature and frequency tracking
-- 📊 Per-core CPU frequency breakdown
-- 🧪 Adjustable polling intervals
-- 🌙 Dark & Light theme support
-- 🛠️ Works with X11 and Wayland (via AyatanaAppIndicator)
-- 🔒 No root required
+- Real-time CPU usage, frequency (with per-core breakdown), Tctl and
+  per-CCD temperatures
+- NVIDIA GPU usage, temperature, clocks, power, memory, fan % and
+  per-fan RPM, throttle temperature
+- RAM usage/used, swap, and DDR5 DIMM temperatures (spd5118)
+- NVMe composite temperatures, iGPU temperature
+- Adjustable polling interval, dark & light themes
+- Works on X11 and Wayland (Qt tray; AyatanaAppIndicator when present)
+- Headless CLI for scripting and sensor checks — no GUI needed
+
+Sensors are read from world-readable sources only (psutil, hwmon,
+`nvidia-smi`). Anything unavailable on your system is silently skipped
+rather than erroring.
 
 ---
 
-## 📸 Screenshots
-
-![Main Window](Main_gui.png)
-![Settings Window](settings_gui.png)
-
----
-
-## 🚀 Installation
-
-Clone this repo and run `install.py`. It creates a `.venv` next to the
-script, installs dependencies into it (no root, no system pip), writes a
-desktop entry, and launches the app:
+## Installation
 
 ```bash
 git clone https://github.com/england-sudo/Linfo.git
 cd Linfo
-chmod +x install.py
 python3 install.py
 ```
 
+`install.py` creates a `.venv` next to the script, installs
+dependencies into it (no root, no system pip — safe on
+externally-managed distros), writes a desktop entry, and launches the
+app. Re-running it refreshes everything. Use `--no-launch` to install
+without starting the GUI.
+
 Optional system tools, used when present and skipped when not:
-`nvidia-smi` (GPU stats), `nvidia-settings` (per-fan RPM on X11),
+`nvidia-smi` (GPU stats), `nvidia-settings` (per-fan RPM),
 `dmidecode` (RAM speed; needs root to read, so usually skipped),
-PyGObject + AyatanaAppIndicator (Wayland tray).
+PyGObject + AyatanaAppIndicator (alternative Wayland tray).
 
 ---
 
-## ⚙️ Usage
+## Usage
 
-Run the application:
+GUI:
 ```bash
 .venv/bin/python hwtop.py
 ```
+Or launch "Linfo" from your app menu. Closing the window minimizes to
+the tray; quit from the tray menu or File → Exit.
 
-Or check sensors headlessly, no GUI:
+CLI (no GUI, no root):
 ```bash
 .venv/bin/python cli.py              # one snapshot
 .venv/bin/python cli.py --json       # JSON snapshot
@@ -59,59 +64,31 @@ Or check sensors headlessly, no GUI:
 # equivalently: .venv/bin/python hwtop.py --cli --json
 ```
 
-Or use the `.desktop` launcher from your app menu once installed by searching for "linfo"
+---
+
+## Configuration
+
+Settings → Preferences: theme, polling interval, per-core view,
+start minimized to tray. View menu toggles per-core frequencies and
+expand/collapse all. Min/Max/Average cover a rolling window of the
+last 300 samples.
 
 ---
 
-## 🧩 Configuration
-
-- Open the **Settings** window from the tray or menu bar.
-- Choose between **dark** or **light** themes.
-- Enable per-core CPU frequency view.
-- Customize polling interval.
-- Decide whether to start minimized.
-
-Changes are saved automatically and applied on next run.
-
----
-
-## 💡 Roadmap
+## Roadmap
 
 - [ ] Graphing history for metrics
-- [ ] Export stats to CSV or JSON
+- [ ] Export stats to CSV or JSON from the GUI
 - [ ] Alerts on high temperatures
-- [ ] AMD/Intel GPU support beyond `nvidia-smi`
+- [ ] AMD/Intel discrete GPU support beyond `nvidia-smi`
+- [ ] CPU package power (RAPL is root-only on most kernels)
 
 ---
 
-## 📜 License
+## License
 
-MIT License
+MIT License — Copyright (c) 2025 Alex England
 
-Copyright (c) 2025 Alex England
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
----
-
-## 👨‍💻 Author
+## Author
 
 Developed by [Alex England](https://github.com/england-sudo)
-
