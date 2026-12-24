@@ -35,25 +35,7 @@ class LinfoApp(QMainWindow):
             "RAM": True,
         }
 
-        # If not running as root, re-launch via pkexec
-        if os.geteuid() != 0:
-            print("Requesting root access via pkexec...")
-            binary_path = os.path.abspath(sys.argv[0])
-            env_vars = {
-                "PATH": os.environ.get("PATH", ""),
-                "DISPLAY": os.environ.get("DISPLAY", ""),
-                "XAUTHORITY": os.environ.get("XAUTHORITY", ""),
-                "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", ""),
-                "LANG": os.environ.get("LANG", "C.UTF-8"),
-                "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-            }
-            cmd = ["pkexec", "env"]
-            for k, v in env_vars.items():
-                if v:
-                    cmd.append(f"{k}={v}")
-            cmd.append(binary_path)
-            cmd.extend(sys.argv[1:])
-            os.execvp("pkexec", cmd)
+        # No root needed: sensors read world-readable sources.
 
         # Initialize hardware sensor backend
         self.system_stats = sensor()
@@ -113,7 +95,7 @@ class LinfoApp(QMainWindow):
         self.tray = create_tray(self, resource_path("icon.svg"))
 
         # Set up Setting window
-        if self.settings.value("start_minimized", True, type=bool):
+        if self.settings.value("start_minimized", False, type=bool):
             self.hide()
         else:
             self.show()
@@ -130,7 +112,7 @@ class LinfoApp(QMainWindow):
         self.settings_window.destroyed.connect(self.apply_settings)  # when closed
 
     def apply_settings(self):
-        self.cpu_expanded = self.settings.value("cpu_expanded", False, type=bool)
+        self.per_core_expanded = self.settings.value("cpu_expanded", False, type=bool)
         interval = self.settings.value("polling_interval", 1000, type=int)
         self.timer.setInterval(interval)
         theme = self.settings.value("theme", "dark")
@@ -182,9 +164,9 @@ class LinfoApp(QMainWindow):
             elif value > 70:
                 item.setForeground(QColor("orange"))
         elif key == "GPU Power" and isinstance(value, (int, float)):
-            if value > 110:
+            if value > 450:
                 item.setForeground(QColor("red"))
-            elif value > 90:
+            elif value > 350:
                 item.setForeground(QColor("orange"))
         return item
 
@@ -262,9 +244,10 @@ class LinfoApp(QMainWindow):
                     freq_toggle.setCheckable(True)
                     freq_toggle.setChecked(self.per_core_expanded)
                     freq_toggle.setArrowType(Qt.ArrowType.UpArrow if self.per_core_expanded else Qt.ArrowType.DownArrow)
+                    freq_toggle.toggled.connect(self.toggle_per_core)
                     self.table.setCellWidget(row, 0, freq_toggle)
                     unit = self.get_unit_for_key(key)
-                    for col, val in zip(range(1, 4), [min(values), max(values), int(sum(values) / len(values))]):
+                    for col, val in zip(range(1, 4), [min(values), max(values), round(sum(values) / len(values), 1)]):
                         item = QTableWidgetItem(f"{val} {unit}")
                         item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                         self.table.setItem(row, col, item)
@@ -278,7 +261,7 @@ class LinfoApp(QMainWindow):
                                 continue
                             self.table.insertRow(row)
                             self.table.setItem(row, 0, QTableWidgetItem(core_key))
-                            for col, val in zip(range(1, 4), [min(core_values), max(core_values), int(sum(core_values) / len(core_values))]):
+                            for col, val in zip(range(1, 4), [min(core_values), max(core_values), round(sum(core_values) / len(core_values), 1)]):
                                 item = QTableWidgetItem(f"{val} MHz")
                                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                                 self.table.setItem(row, col, item)
@@ -292,7 +275,7 @@ class LinfoApp(QMainWindow):
                 self.table.insertRow(row)
                 self.table.setItem(row, 0, QTableWidgetItem(key))
                 unit = self.get_unit_for_key(key)
-                for col, val in zip(range(1, 4), [min(values), max(values), int(sum(values) / len(values))]):
+                for col, val in zip(range(1, 4), [min(values), max(values), round(sum(values) / len(values), 1)]):
                     item = QTableWidgetItem(f"{val} {unit}")
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     self.table.setItem(row, col, item)
@@ -310,6 +293,10 @@ class LinfoApp(QMainWindow):
 
 
 if __name__ == "__main__":
+    if "--cli" in sys.argv:
+        sys.argv.remove("--cli")
+        from cli import main as cli_main
+        sys.exit(cli_main(sys.argv[1:]))
     app = QApplication(sys.argv)
     window = LinfoApp()
     sys.exit(app.exec())

@@ -12,7 +12,7 @@
 - 🧪 Adjustable polling intervals
 - 🌙 Dark & Light theme support
 - 🛠️ Works with X11 and Wayland (via AyatanaAppIndicator)
-- 🔒 Elevates with `pkexec` if not run as root
+- 🔒 No root required
 
 ---
 
@@ -25,19 +25,21 @@
 
 ## 🚀 Installation
 
-Clone this repo and run `install.py` to create a desktop entry and launch the app:
+Clone this repo and run `install.py`. It creates a `.venv` next to the
+script, installs dependencies into it (no root, no system pip), writes a
+desktop entry, and launches the app:
 
 ```bash
-git clone https://github.com/meatsack-sudo/linfo.git
-cd linfo
+git clone https://github.com/england-sudo/Linfo.git
+cd Linfo
 chmod +x install.py
 python3 install.py
 ```
 
-Install.py should handle dependencies but if not, ensure you install everything in requirements.txt:
-```bash
-sudo apt install python3-pyqt6 python3-psutil dmidecode
-```
+Optional system tools, used when present and skipped when not:
+`nvidia-smi` (GPU stats), `nvidia-settings` (per-fan RPM on X11),
+`dmidecode` (RAM speed; needs root to read, so usually skipped),
+PyGObject + AyatanaAppIndicator (Wayland tray).
 
 ---
 
@@ -45,7 +47,16 @@ sudo apt install python3-pyqt6 python3-psutil dmidecode
 
 Run the application:
 ```bash
-python3 hwtop.py
+.venv/bin/python hwtop.py
+```
+
+Or check sensors headlessly, no GUI:
+```bash
+.venv/bin/python cli.py              # one snapshot
+.venv/bin/python cli.py --json       # JSON snapshot
+.venv/bin/python cli.py --watch 1    # refresh every second
+.venv/bin/python cli.py --samples 10 # min/max/avg summary
+# equivalently: .venv/bin/python hwtop.py --cli --json
 ```
 
 Or use the `.desktop` launcher from your app menu once installed by searching for "linfo"
@@ -102,5 +113,5 @@ SOFTWARE.
 
 ## 👨‍💻 Author
 
-Developed by [Alex England](https://github.com/meatsack-sudo)
+Developed by [Alex England](https://github.com/england-sudo)
 

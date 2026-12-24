@@ -1,3 +1,5 @@
-# Ignore pyinstaller executables and build files
 dist/
 build/
+.venv/
+__pycache__/
+*.pyc

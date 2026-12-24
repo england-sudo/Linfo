@@ -1,359 +1,242 @@
-import psutil
-import subprocess
+"""Hardware sensor backend for Linfo.
+
+Design rules:
+- No root required. Everything here reads world-readable sources
+  (psutil / hwmon via psutil, nvidia-smi). RAM frequency via dmidecode
+  needs root, so it is read once, cached, and silently skipped when
+  unavailable instead of prompting every poll.
+- One nvidia-smi invocation per poll for all GPU metrics.
+- Every getter degrades to "Unknown" instead of raising, so a missing
+  GPU/driver/tool never takes the app down.
+"""
+
 import platform
 import re
+import shutil
+import subprocess
+
+import psutil
+
+UNKNOWN = "Unknown"
+
+# All GPU fields fetched in a single nvidia-smi call, in order.
+_GPU_QUERY_FIELDS = [
+    "name",
+    "temperature.gpu",
+    "clocks.gr",
+    "clocks.mem",
+    "memory.used",
+    "memory.total",
+    "fan.speed",
+    "power.draw",
+]
+_GPU_KEYS = [
+    "GPU Name",
+    "GPU Temperature",
+    "GPU Core Frequency",
+    "GPU Memory Frequency",
+    "GPU Memory Usage",
+    "GPU Memory",
+    "GPU Fan Speed",
+    "GPU Power",
+]
+
+UNITS = {
+    "CPU Usage": "%",
+    "CPU Frequency": "MHz",
+    "CPU Temperature": "°C",
+    "RAM Usage": "%",
+    "RAM Frequency": "MT/s",
+    "GPU Temperature": "°C",
+    "GPU Throttle Temperature": "°C",
+    "GPU Core Frequency": "MHz",
+    "GPU Memory Frequency": "MHz",
+    "GPU Memory": "MiB",
+    "GPU Memory Usage": "MiB",
+    "GPU Fan Speed": "%",
+    "GPU Fan Speed RPM": "RPM",
+    "GPU Power": "W",
+}
+
+HISTORY_LIMIT = 300  # samples kept per metric (~5 min at 1s polling)
 
 
-class sensor:
-    # Main class for fetching and tracking our stats
+def _run(cmd, timeout=5):
+    """Run a command, return stdout or None on any failure."""
+    try:
+        return subprocess.check_output(
+            cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout
+        )
+    except Exception:
+        return None
+
+
+class Sensor:
+    """Fetches and tracks hardware stats with min/max/avg history."""
+
     def __init__(self):
-        self.stats = {
-            "CPU Usage": [],
-            "CPU Frequency": [],
-            "CPU Temperature": [],
-            "RAM Usage": [],
-            "RAM Frequency": [],
-            "GPU Temperature": [],
-            "GPU Throttle Temperature": [],
-            "GPU Core Frequency": [],
-            "GPU Memory Frequency": [],
-            "GPU Memory": [],
-            "GPU Memory Usage": [],
-            "GPU Fan Speed": [],
-            "GPU Fan Speed RPM": [],
-            "GPU Power": [],
-        }
-
-        self.units = {
-            "CPU Usage": "%",
-            "CPU Frequency": "MHz",
-            "CPU Temperature": "°C",
-            "RAM Usage": "%",
-            "RAM Frequency": "MHz",
-            "GPU Temperature": "°C",
-            "GPU Throttle Temperature": "°C",
-            "GPU Core Frequency": "MHz",
-            "GPU Memory Frequency": "MHz",
-            "GPU Memory": "MiB",
-            "GPU Memory Usage": "MiB",
-            "GPU Fan Speed": "%",
-            "GPU Fan Speed RPM": "RPM",
-            "GPU Power": "W",
-        }
-
+        self.stats = {}
+        self.units = dict(UNITS)
+        self._ram_frequency = self._read_ram_frequency()  # once, cached
+        self._gpu_fan_list = None  # built lazily, X11/nvidia-settings only
         self.component_names = {
-            "CPU": self.get_cpu_name(),
-            "GPU": self.get_gpu_name(),
+            "CPU": self._cpu_name(),
+            "GPU": UNKNOWN,
         }
+        # Prime psutil's cpu_percent so the first real reading is valid.
+        psutil.cpu_percent(interval=None)
 
-    def update_stats(self, key, value):
-        if value == "Unknown" or value is None:
-            return "Unknown"
-
+    # -- history ------------------------------------------------------
+    def _record(self, key, value):
+        if value is None or value == UNKNOWN:
+            return
         try:
-            # Convert value to float (if numeric) and update the history.
             value = float(value)
-            if key not in self.stats:
-                self.stats[key] = []
-            self.stats[key].append(value)
+        except (TypeError, ValueError):
+            return
+        history = self.stats.setdefault(key, [])
+        history.append(value)
+        if len(history) > HISTORY_LIMIT:
+            del history[: len(history) - HISTORY_LIMIT]
 
-            # If more than 50 entries, preserve the current min and max.
-            if len(self.stats[key]) > 50:
-                current_min = min(self.stats[key])
-                current_max = max(self.stats[key])
-                removed = False
-                for i in range(len(self.stats[key])):
-                    if self.stats[key][i] != current_min and self.stats[key][i] != current_max:
-                        self.stats[key].pop(i)
-                        removed = True
-                        break
-                if not removed:
-                    self.stats[key].pop(0)
-            return value
-        except ValueError:
-            return "Unknown"
+    # -- static info --------------------------------------------------
+    def _cpu_name(self):
+        out = _run(["lscpu"])
+        if out:
+            for line in out.splitlines():
+                if line.startswith("Model name:"):
+                    return line.split(":", 1)[1].strip()
+        return platform.processor() or UNKNOWN
 
-    def get_cpu_name(self):
-        try:
-            return subprocess.check_output(["lscpu"], text=True).split("Model name:")[1].strip().split("\n")[0]
-        except:
-            return platform.processor()
+    def _read_ram_frequency(self):
+        """Configured RAM speed via dmidecode. Needs root; never prompts.
 
-    def get_gpu_name(self):
-        try:
-            output = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True
-            )
-            return output.strip()
-        except:
-            return "Unknown GPU"
-
-    def get_cpu_frequency(self):
+        Returns the max configured speed in MT/s, or UNKNOWN. Called once
+        at startup — RAM speed does not change while the machine runs.
         """
-        Return a tuple of (overall CPU frequency [MHz], list of per-core frequencies).
-        """
-        try:
-            overall_freq = int(psutil.cpu_freq().current)
-            per_core_freqs = [f.current for f in psutil.cpu_freq(percpu=True)]
-            return overall_freq, per_core_freqs
-        except:
-            return "Unknown", []
+        if not shutil.which("dmidecode"):
+            return UNKNOWN
+        out = _run(["dmidecode", "-t", "17"])
+        if not out:
+            return UNKNOWN
+        frequencies = []
+        for line in out.splitlines():
+            if "Configured Memory Speed:" in line or "Configured Clock Speed:" in line:
+                match = re.search(r"(\d+)", line.split(":", 1)[1])
+                if match:
+                    frequencies.append(int(match.group(1)))
+        return max(frequencies) if frequencies else UNKNOWN
 
-    def get_cpu_temperature(self):
-        """
-        Return CPU temperature via psutil.
-        """
+    # -- CPU / RAM ----------------------------------------------------
+    def _cpu_temperature(self):
         try:
             temps = psutil.sensors_temperatures()
-            if not temps:
-                return "Unknown"
-            for name, entries in temps.items():
-                if name.lower() in ["coretemp", "k10temp", "cpu-thermal"]:
-                    core_readings = [temp.current for temp in entries if temp.current is not None]
-                    if core_readings:
-                        return sum(core_readings) / len(core_readings)
-            return "Unknown"
         except Exception:
-            return "Unknown"
+            return UNKNOWN
+        for name in ("k10temp", "coretemp", "cpu_thermal", "zenpower"):
+            entries = temps.get(name)
+            if entries:
+                # Prefer the package/Tctl reading over per-core CCDs.
+                for entry in entries:
+                    if entry.label and entry.label.lower() in ("tctl", "tdie", "package id 0"):
+                        return entry.current
+                readings = [e.current for e in entries if e.current is not None]
+                if readings:
+                    return max(readings)
+        return UNKNOWN
 
-    def get_ram_frequency(self):
-        """
-        Try to read RAM frequency from 'dmidecode -t 17'. 
-        Returns the highest detected frequency or 'Unknown'.
-        """
-        try:
-            output = subprocess.check_output(["pkexec", "dmidecode", "-t", "17"],
-                                               text=True, stderr=subprocess.STDOUT)
-            frequencies = []
-            for line in output.split("\n"):
-                if "Configured Clock Speed:" in line or "Speed:" in line:
-                    freq = line.split(":")[-1].strip().split(" ")[0]
-                    if freq.isdigit():
-                        frequencies.append(int(freq))
-            if frequencies:
-                return max(frequencies)
-        except:
-            pass
-        return "Unknown"
+    # -- GPU ----------------------------------------------------------
+    def _poll_gpu(self):
+        """One nvidia-smi call for every GPU metric."""
+        if not shutil.which("nvidia-smi"):
+            return
+        out = _run([
+            "nvidia-smi",
+            f"--query-gpu={','.join(_GPU_QUERY_FIELDS)}",
+            "--format=csv,noheader,nounits",
+        ])
+        if not out:
+            return
+        values = [v.strip() for v in out.strip().splitlines()[0].split(",")]
+        for key, value in zip(_GPU_KEYS, values):
+            if key == "GPU Name":
+                self.component_names["GPU"] = value
+            elif value not in ("[N/A]", "N/A", ""):
+                self._record(key, value)
 
-    def get_gpu_fan_speed_percent(self):
-        """
-        Uses nvidia-smi to read GPU Fan speed (percent).
-        Returns int or 'Unknown'.
-        """
-        try:
-            output = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=fan.speed", "--format=csv,noheader,nounits"],
-                text=True
-            )
-            return int(output.strip())
-        except:
-            return "Unknown"
-
-    def build_gpu_fan_list(self):
-        """
-        Iteratively attempts to query GPUCurrentFanSpeedRPM for fan indices starting at 0.
-        Returns a list of indices for which the query returns a valid numeric value.
-        """
-        fan_list = []
-        idx = 0
-        while True:
-            try:
-                rpm_out = subprocess.check_output(
-                    ["nvidia-settings", "-q", f"[fan:{idx}]/GPUCurrentFanSpeedRPM"],
-                    text=True
-                )
-                # Look for a numeric value in the output, e.g. ": 1379.".
-                match = re.search(r":\s*([0-9]+)\.", rpm_out)
-                if match:
-                    fan_list.append(idx)
-                    idx += 1
+    def _poll_gpu_fans_rpm(self):
+        """Per-fan RPM via nvidia-settings. X11 only; silently skipped
+        on Wayland or when the tool is missing."""
+        if not shutil.which("nvidia-settings"):
+            return
+        if self._gpu_fan_list is None:
+            self._gpu_fan_list = []
+            for idx in range(8):
+                out = _run(["nvidia-settings", "-q", f"[fan:{idx}]/GPUCurrentFanSpeedRPM"])
+                if out and re.search(r":\s*(\d+)\.", out):
+                    self._gpu_fan_list.append(idx)
                 else:
-                    # If no numeric value is found, assume this index is not valid.
                     break
-            except subprocess.CalledProcessError:
-                # The query failed; assume no more fans exist.
-                break
-        return fan_list
+        for idx in self._gpu_fan_list:
+            out = _run(["nvidia-settings", "-q", f"[fan:{idx}]/GPUCurrentFanSpeedRPM"])
+            if out:
+                match = re.search(r":\s*(\d+)\.", out)
+                if match:
+                    self._record(f"GPU Fan Speed RPM {idx}", int(match.group(1)))
 
-    def get_gpu_fan_speed_rpm(self):
-        """
-        Uses the cached fan list (built via build_gpu_fan_list) to query GPUCurrentFanSpeedRPM.
-        Returns a list of RPM values (ints) for each valid fan.
-        """
-        # Build and cache the fan list on first use.
-        if not hasattr(self, "gpu_fan_list"):
-            self.gpu_fan_list = self.build_gpu_fan_list()
-        rpm_values = []
-        for idx in self.gpu_fan_list:
-            rpm_out = subprocess.check_output(
-                ["nvidia-settings", "-q", f"[fan:{idx}]/GPUCurrentFanSpeedRPM"],
-                text=True
-            )
-            match = re.search(r":\s*([0-9]+)\.", rpm_out)
+    def _gpu_throttle_temperature(self):
+        if not shutil.which("nvidia-settings"):
+            return
+        out = _run(["nvidia-settings", "-q", "[gpu:0]/GPUSlowdownTempThreshold"])
+        if out:
+            match = re.search(r":\s*(\d+)\.", out)
             if match:
-                rpm_values.append(int(match.group(1)))
-            else:
-                # If a particular fan's RPM cannot be parsed, record None or "Unknown".
-                rpm_values.append("Unknown")
-        return rpm_values
+                self._record("GPU Throttle Temperature", int(match.group(1)))
 
-
-
-    def get_gpu_memory_frequency(self):
-        """
-        Uses nvidia-smi to read GPU Memory frequency (MHz).
-        Returns int or 'Unknown'.
-        """
-        try:
-            output = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=clocks.mem", "--format=csv,noheader"],
-                text=True
-            )
-            return int(output.strip().split(" ")[0])
-        except:
-            return "Unknown"
-
-    def get_gpu_memory_usage(self):
-        """
-        Uses nvidia-smi to read GPU Memory usage (MiB).
-        Returns int or 'Unknown'.
-        """
-        try:
-            output = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                text=True
-            )
-            return int(output.strip())
-        except:
-            return "Unknown"
-
-    def get_gpu_memory_total(self):
-        """
-        Uses nvidia-smi to read GPU Memory total (MiB).
-        Returns int or 'Unknown'.
-        """
-        try:
-            output = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                text=True
-            )
-            return int(output.strip())
-        except:
-            return "Unknown"
-
-    def get_gpu_frequency(self):
-        """
-        Uses nvidia-smi to read GPU Core frequency (MHz).
-        Returns int or 'Unknown'.
-        """
-        try:
-            output = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=clocks.gr", "--format=csv,noheader"],
-                text=True
-            )
-            return int(output.strip().split(" ")[0])
-        except:
-            return "Unknown"
-
-    def get_gpu_power(self):
-        """
-        Uses nvidia-smi to read GPU power (Watts).
-        Returns int or 'Unknown'.
-        """
-        try:
-            output = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=gpu.power.draw.instant", "--format=csv,noheader,nounits"],
-                text=True
-            )
-            return int(float(output.strip()))
-        except:
-            return "Unknown"
-
-    def get_gpu_temperature(self):
-        """
-        Uses nvidia-smi to read the GPU temperature.
-        Returns float or 'Unknown'.
-        """
-        try:
-            output = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader"],
-                text=True
-            )
-            return float(output.strip())
-        except Exception:
-            return "Unknown"
-
-    def get_gpu_throttle_temperature(self):
-        try:
-            output = subprocess.check_output(
-                ["nvidia-settings", "-q", "[gpu:0]/GPUSlowdownTempThreshold"],
-                text=True, stderr=subprocess.PIPE  # Capture stderr for debugging
-            )
-            match = re.search(r":\s*([0-9]+)\.", output)
-            if match:
-                return int(match.group(1))
-            else:
-                print(f"Warning: Could not parse throttle temperature. Output: {output}")
-                return "Unknown"
-        except subprocess.CalledProcessError as e:
-            print(f"Warning: Error getting throttle temperature: {e}")
-            return "Unknown"
-
+    # -- main poll ----------------------------------------------------
     def update_all(self):
-        """
-        Fetch the latest values for each metric and update self.stats.
-        Returns a tuple or list of per-core frequencies if needed by the GUI.
-        """
-        # CPU Usage
-        self.update_stats("CPU Usage", psutil.cpu_percent())
+        self._record("CPU Usage", psutil.cpu_percent(interval=None))
 
-        # CPU Frequency and per-core frequencies
-        cpu_freq, per_core_freqs = self.get_cpu_frequency()
-        self.update_stats("CPU Frequency", cpu_freq)
-        for i, freq in enumerate(per_core_freqs):
-            self.update_stats(f"Core {i} Frequency", freq)
+        freq = psutil.cpu_freq()
+        if freq:
+            self._record("CPU Frequency", freq.current)
+        for i, core in enumerate(psutil.cpu_freq(percpu=True) or []):
+            self._record(f"Core {i} Frequency", core.current)
 
-        # CPU Temperature
-        self.update_stats("CPU Temperature", self.get_cpu_temperature())
+        self._record("CPU Temperature", self._cpu_temperature())
+        self._record("RAM Usage", psutil.virtual_memory().percent)
+        self._record("RAM Frequency", self._ram_frequency)
 
-        # RAM Usage
-        self.update_stats("RAM Usage", psutil.virtual_memory().percent)
+        self._poll_gpu()
+        self._poll_gpu_fans_rpm()
+        self._gpu_throttle_temperature()
 
-        # RAM Frequency
-        self.update_stats("RAM Frequency", self.get_ram_frequency())
+    # -- reporting ----------------------------------------------------
+    def snapshot(self):
+        """Current values as {metric: (value, unit)} for CLI/JSON use."""
+        result = {}
+        for key in sorted(self.stats):
+            values = self.stats[key]
+            if values:
+                unit = "MHz" if key.startswith("Core ") else self.units.get(key, "")
+                result[key] = (values[-1], unit)
+        return result
 
-        # GPU Core Frequency
-        self.update_stats("GPU Core Frequency", self.get_gpu_frequency())
+    def summary(self):
+        """Min/max/avg/current per metric."""
+        result = {}
+        for key in sorted(self.stats):
+            values = self.stats[key]
+            if values:
+                result[key] = {
+                    "min": min(values),
+                    "max": max(values),
+                    "avg": sum(values) / len(values),
+                    "current": values[-1],
+                    "unit": "MHz" if key.startswith("Core ") else self.units.get(key, ""),
+                }
+        return result
 
-        # GPU Power
-        self.update_stats("GPU Power", self.get_gpu_power())
 
-        # GPU Temperature
-        self.update_stats("GPU Temperature", self.get_gpu_temperature())
-
-        # GPU Memory Frequency
-        self.update_stats("GPU Memory Frequency", self.get_gpu_memory_frequency())
-
-        # GPU Memory Usage
-        self.update_stats("GPU Memory Usage", self.get_gpu_memory_usage())
-
-        # GPU Memory Total
-        self.update_stats("GPU Memory", self.get_gpu_memory_total())
-
-        # GPU Fan Speed (percent)
-        self.update_stats("GPU Fan Speed", self.get_gpu_fan_speed_percent())
-
-        # GPU Fan Speed RPM: update each fan separately using the list from the sensor
-        fan_rpm = self.get_gpu_fan_speed_rpm()
-        if isinstance(fan_rpm, list):
-            for idx, rpm in enumerate(fan_rpm):
-                self.update_stats(f"GPU Fan Speed RPM {idx}", rpm)
-        else:
-            self.update_stats("GPU Fan Speed RPM", fan_rpm)
-
-        # GPU Throttle Temperature
-        self.update_stats("GPU Throttle Temperature", self.get_gpu_throttle_temperature())
-
-        return per_core_freqs
-
+# Backwards-compatible alias (old name was lowercase).
+sensor = Sensor
